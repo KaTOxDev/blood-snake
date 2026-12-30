@@ -1,0 +1,353 @@
+/// Terminal UI, keyboard controls and timer loop for Snake.
+namespace snake
+
+/// Messages delivered to `update`; the background ticker sends `Tick` at a fixed interval.
+@derive(Copy)
+enum Msg {
+    Tick,
+}
+
+/// Milliseconds between game steps while playing.
+const TICK_MS: i64 = 120i64
+
+/// Board rendering geometry: every cell is two columns wide so it looks roughly square.
+const BOARD_INNER_W: u16 = 48u16
+const BOARD_OUTER_W: u16 = 50u16
+
+const C_ROOT_BG: u32 = 0x070B14
+const C_BOARD_BG: u32 = 0x0B1220
+const C_CELL_A: u32 = 0x0F172A
+const C_CELL_B: u32 = 0x111D35
+const C_BORDER: u32 = 0x334155
+const C_TITLE: u32 = 0x4ADE80
+const C_MUTED: u32 = 0x94A3B8
+const C_SCORE: u32 = 0xF8FAFC
+const C_BEST: u32 = 0xFBBF24
+const C_FOOD: u32 = 0xF43F5E
+const C_HEAD: u32 = 0x86EFAC
+const C_BODY_0: u32 = 0x15803D
+const C_BODY_1: u32 = 0x16A34A
+const C_BODY_2: u32 = 0x22C55E
+const C_BODY_3: u32 = 0x4ADE80
+const C_WARN: u32 = 0xFBBF24
+const C_BAD: u32 = 0xFB7185
+const C_GOOD: u32 = 0x86EFAC
+
+fn ink(rgb: u32) -> ui.tokens.PackedColor {
+    ui.tokens.PackedColor.hex(rgb)
+}
+
+/// Maps a body index to one of four green bands, fading from dark tail to bright neck.
+fn body_rgb(index: u64, len: u64) -> u32 {
+    let band = index * 4u64 / len
+    if band == 0u64 {
+        C_BODY_0
+    } else if band == 1u64 {
+        C_BODY_1
+    } else if band == 2u64 {
+        C_BODY_2
+    } else {
+        C_BODY_3
+    }
+}
+
+/// Background color of one board cell (the glyph itself is two spaces, so the cell reads as a
+/// colored tile).
+fn cell_rgb(s: snake.game.State, x: i32, y: i32) -> u32 {
+    let p = snake.game.Point { x: x, y: y }
+    match snake.game.cell_at(s, p) {
+        .Food => C_FOOD,
+        .Head => C_HEAD,
+        .Body { index } => body_rgb(index, s.snake.len()),
+        .Empty => if (x + y) % 2 == 0 { C_CELL_A } else { C_CELL_B },
+    }
+}
+
+/// Declares the whole screen from the current game state.
+fn draw(s: snake.game.State, mut v: tui.View<Msg>) {
+    v.col(tui.Box {
+        width: .Fill,
+        height: .Fill,
+        align: .Center,
+        justify: .Center,
+        background: ink(C_ROOT_BG),
+    }) { mut v =>
+        v.rich(width: .fixed(BOARD_OUTER_W), height: .fixed(1u16), background: ink(C_ROOT_BG)) { mut v =>
+            v.span(" SNAKE", foreground: ink(C_TITLE), bold: true)
+            v.span("   SCORE ", foreground: ink(C_MUTED))
+            v.span("${s.score}", foreground: ink(C_SCORE), bold: true)
+            v.span("   BEST ", foreground: ink(C_MUTED))
+            v.span("${s.best}", foreground: ink(C_BEST), bold: true)
+        }
+
+        v.col_keyed("board", tui.Box {
+            border: .Rounded,
+            border_color: ink(C_BORDER),
+            background: ink(C_BOARD_BG),
+        }) { mut v =>
+            for y in 0..snake.game.GRID_H {
+                v.rich(width: .fixed(BOARD_INNER_W), height: .fixed(1u16), background: ink(C_BOARD_BG)) { mut v =>
+                    for x in 0..snake.game.GRID_W {
+                        let rgb = cell_rgb(s, x, y)
+                        v.span("  ", background: ink(rgb))
+                    }
+                }
+            }
+        }
+
+        v.rich(width: .fixed(BOARD_OUTER_W), height: .fixed(1u16), background: ink(C_ROOT_BG)) { mut v =>
+            match s.phase {
+                .Playing => {
+                    v.span(" Arrows/WASD move | P pause | R restart | Q quit", foreground: ink(C_MUTED))
+                },
+                .Paused => {
+                    v.span(" PAUSED", foreground: ink(C_WARN), bold: true)
+                    v.span(" - P/Space resume | R restart | Q quit", foreground: ink(C_MUTED))
+                },
+                .GameOver => {
+                    v.span(" GAME OVER", foreground: ink(C_BAD), bold: true)
+                    v.span(" - Enter/R restart | Q quit", foreground: ink(C_MUTED))
+                },
+                .Won => {
+                    v.span(" YOU WIN!", foreground: ink(C_GOOD), bold: true)
+                    v.span(" - Enter/R restart | Q quit", foreground: ink(C_MUTED))
+                },
+            }
+        }
+    }
+}
+
+/// Applies one message to the game state.
+fn update(mut s: snake.game.State, msg: Msg) -> tui.Action {
+    match msg {
+        .Tick => {
+            if snake.game.tick(mut s) {
+                .Redraw
+            } else {
+                .None
+            }
+        },
+    }
+}
+
+fn is_key(code: u32, ev: terminal.Event) -> bool {
+    tui.matches_chord(tui.chord(code, 0u8), ev)
+}
+
+fn is_letter(ev: terminal.Event, lower: u32, upper: u32) -> bool {
+    is_key(lower, ev) || is_key(upper, ev)
+}
+
+fn dir_action(mut s: snake.game.State, d: snake.game.Direction) -> tui.Action {
+    if snake.game.turn(mut s, d) {
+        .Redraw
+    } else {
+        .None
+    }
+}
+
+/// Handles keys that did not activate a widget: movement, pause, restart, and quit.
+fn on_key(mut s: snake.game.State, ev: terminal.Event) -> tui.Action {
+    if is_letter(ev, 'q', 'Q') || is_key(terminal.KEY_ESCAPE, ev) {
+        return .Quit
+    }
+    if is_letter(ev, 'r', 'R') {
+        let seed = s.rng
+        snake.game.restart(mut s, seed)
+        return .Redraw
+    }
+    if is_letter(ev, 'p', 'P') || is_key(' ', ev) {
+        if snake.game.toggle_pause(mut s) {
+            return .Redraw
+        }
+        return .None
+    }
+    if is_key(terminal.KEY_UP, ev) || is_letter(ev, 'w', 'W') {
+        return dir_action(mut s, .Up)
+    }
+    if is_key(terminal.KEY_DOWN, ev) || is_letter(ev, 's', 'S') {
+        return dir_action(mut s, .Down)
+    }
+    if is_key(terminal.KEY_LEFT, ev) || is_letter(ev, 'a', 'A') {
+        return dir_action(mut s, .Left)
+    }
+    if is_key(terminal.KEY_RIGHT, ev) || is_letter(ev, 'd', 'D') {
+        return dir_action(mut s, .Right)
+    }
+    if is_key(terminal.KEY_ENTER, ev) {
+        if s.phase == .GameOver || s.phase == .Won {
+            let seed = s.rng
+            snake.game.restart(mut s, seed)
+            return .Redraw
+        }
+    }
+    .None
+}
+
+pub fn main() -> u8 {
+    provide {
+        std.sys.Host,
+        std.os.Libc,
+        std.os.ExitCleanup,
+        terminal.HostSys,
+        terminal.TermWakeCtlSys,
+        terminal.TermWakeSys,
+        std.tasks.Tasks = std.tasks.PoolTasks,
+    } {
+        let config = tui.RunConfig { title: "Snake" }
+        let rt = tui.Runtime.new<Msg>(80u16, 24u16, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let waker = wake.waker()
+        let inbox = std.sync.Channel.new<Msg>(16u64)
+        let state = snake.game.new_game(std.sys.Clock.now())
+        let status = 1i32
+        scope {
+            let ticker = fork {
+                loop {
+                    let slept: bool = try {
+                        std.tasks.sleep(std.time.millis(TICK_MS))?
+                        true
+                    } catch { std.tasks.Cancelled {} => false }
+                    if !slept { break }
+                    if inbox.send(Msg.Tick).is_err() { break }
+                    let _ = waker.wake()
+                }
+            }
+            status = tui.run(
+                mut rt,
+                mut state,
+                config,
+                wake,
+                inbox,
+                { mut s, mut v => draw(s, mut v) },
+                { mut s, move msg => update(mut s, msg) },
+                { mut s, ev, _ => on_key(mut s, ev) },
+            )
+            std.sync.Channel.close(inbox)
+            let _ = std.tasks.Task.join(move ticker)
+            std.sync.Channel.release(move inbox)
+        }
+        if status == 0i32 { 0u8 } else { 1u8 }
+    }
+}
+
+priv fn key_event(code: u32) -> terminal.Event {
+    terminal.Event.Key { code: code, mods: 0u8, kind: terminal.KEY_PRESS }
+}
+
+test "render shows the HUD, board frame and help line" {
+    let state = snake.game.new_game(42u64)
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    app.draw { mut v => draw(state, mut v) }
+    assert app.contains("SNAKE")
+    assert app.contains("SCORE 0")
+    assert app.contains("BEST 0")
+    assert app.contains("Arrows/WASD move")
+    assert app.contains("P pause")
+    assert app.contains("R restart")
+    assert app.contains("Q quit")
+}
+
+test "render paints the board with truecolor cell backgrounds" {
+    let state = snake.game.new_game(42u64)
+    let app = tui.TestApp.new<Msg>(80u16, 24u16)
+    app.draw { mut v => draw(state, mut v) }
+    let ansi = app.ansi_str()
+    // Empty checker cell, snake head, body, and food colors are all encoded.
+    assert std.text.contains(ansi, "48;2;15;23;42")
+    assert std.text.contains(ansi, "48;2;134;239;172")
+    assert std.text.contains(ansi, "48;2;21;128;61")
+    assert std.text.contains(ansi, "48;2;244;63;94")
+}
+
+test "render reflects paused, game-over and won phases" {
+    let state = snake.game.new_game(42u64)
+    assert snake.game.toggle_pause(mut state)
+    let paused_app = tui.TestApp.new<Msg>(80u16, 24u16)
+    paused_app.draw { mut v => draw(state, mut v) }
+    assert paused_app.contains("PAUSED")
+    assert paused_app.contains("P/Space resume")
+
+    state.phase = snake.game.Phase.GameOver
+    let over_app = tui.TestApp.new<Msg>(80u16, 24u16)
+    over_app.draw { mut v => draw(state, mut v) }
+    assert over_app.contains("GAME OVER")
+    assert over_app.contains("Enter/R restart")
+    assert !over_app.contains("Arrows/WASD move")
+
+    state.phase = snake.game.Phase.Won
+    let won_app = tui.TestApp.new<Msg>(80u16, 24u16)
+    won_app.draw { mut v => draw(state, mut v) }
+    assert won_app.contains("YOU WIN!")
+    assert won_app.contains("Enter/R restart")
+}
+
+test "timer message advances only while playing" {
+    let s = snake.game.new_game(99u64)
+    s.food = snake.game.Point { x: 0, y: 0 }
+    let head = s.snake[2]
+    assert update(mut s, Msg.Tick) == tui.Action.Redraw
+    assert s.snake[2] == snake.game.Point { x: head.x + 1, y: head.y }
+    assert snake.game.toggle_pause(mut s)
+    assert update(mut s, Msg.Tick) == tui.Action.None
+    assert s.snake[2] == snake.game.Point { x: head.x + 1, y: head.y }
+}
+
+test "keyboard turns, pauses, restarts and quits" {
+    let s = snake.game.new_game(7u64)
+    s.food = snake.game.Point { x: 0, y: 0 }
+    let start = s.snake[2]
+
+    // Arrow keys set the queued direction for the next tick.
+    assert on_key(mut s, key_event(terminal.KEY_UP)) == tui.Action.Redraw
+    assert s.pending_dir == snake.game.Direction.Up
+    // A second turn before the tick is rejected, so no reversal can be smuggled in.
+    assert on_key(mut s, key_event('a')) == tui.Action.None
+    assert s.pending_dir == snake.game.Direction.Up
+    assert update(mut s, Msg.Tick) == tui.Action.Redraw
+    assert s.dir == snake.game.Direction.Up
+    assert s.snake[2] == snake.game.Point { x: start.x, y: start.y - 1 }
+
+    // WASD keys work the same way as arrows.
+    assert on_key(mut s, key_event('a')) == tui.Action.Redraw
+    assert update(mut s, Msg.Tick) == tui.Action.Redraw
+    assert s.dir == snake.game.Direction.Left
+
+    // Pause with P; ticks and turns are ignored; resume with Space.
+    assert on_key(mut s, key_event('p')) == tui.Action.Redraw
+    assert s.phase == snake.game.Phase.Paused
+    assert update(mut s, Msg.Tick) == tui.Action.None
+    assert on_key(mut s, key_event(terminal.KEY_DOWN)) == tui.Action.None
+    assert s.pending_dir == snake.game.Direction.Left
+    assert on_key(mut s, key_event(' ')) == tui.Action.Redraw
+    assert s.phase == snake.game.Phase.Playing
+
+    // R restarts the round but keeps the best score.
+    s.score = 4u64
+    s.best = 4u64
+    assert on_key(mut s, key_event('R')) == tui.Action.Redraw
+    assert s.snake.len() == snake.game.START_LEN
+    assert s.score == 0u64
+    assert s.best == 4u64
+    assert s.snake[2] == snake.game.Point { x: snake.game.GRID_W / 2, y: snake.game.GRID_H / 2 }
+
+    // Enter does nothing while playing, but restarts after game over or a win.
+    assert on_key(mut s, key_event(terminal.KEY_ENTER)) == tui.Action.None
+    s.phase = snake.game.Phase.GameOver
+    assert on_key(mut s, key_event(terminal.KEY_ENTER)) == tui.Action.Redraw
+    assert s.phase == snake.game.Phase.Playing
+    s.phase = snake.game.Phase.Won
+    assert on_key(mut s, key_event(terminal.KEY_ENTER)) == tui.Action.Redraw
+    assert s.phase == snake.game.Phase.Playing
+
+    // Quit keys; Ctrl-C is deliberately unhandled so the runtime's default quit applies.
+    assert on_key(mut s, key_event('q')) == tui.Action.Quit
+    assert on_key(mut s, key_event(terminal.KEY_ESCAPE)) == tui.Action.Quit
+    let ctrl_c = terminal.Event.Key { code: 3u32, mods: 0u8, kind: terminal.KEY_PRESS }
+    assert on_key(mut s, ctrl_c) == tui.Action.None
+
+    // Key releases are ignored.
+    let release = terminal.Event.Key { code: terminal.KEY_UP, mods: 0u8, kind: terminal.KEY_RELEASE }
+    assert on_key(mut s, release) == tui.Action.None
+}

@@ -1,0 +1,484 @@
+/// Pure Snake rules on a fixed grid. No terminal or task dependencies, so the whole game
+/// can be driven deterministically from tests.
+///
+/// The snake body is stored tail-first: `snake[0]` is the tail and the head is the last item.
+namespace snake.game
+
+/// Board width in cells.
+pub const GRID_W: i32 = 24
+/// Board height in cells.
+pub const GRID_H: i32 = 16
+/// Total number of cells on the board.
+pub const CELL_COUNT: u64 = 384u64
+/// Length of the snake when a game starts.
+pub const START_LEN: u64 = 3u64
+
+const SEED_FALLBACK: u64 = 0x9E37_79B9_7F4A_7C15u64
+
+/// One of the four legal movement directions.
+@derive(std.Eq, std.Show, Copy)
+pub enum Direction {
+    Up,
+    Down,
+    Left,
+    Right,
+}
+
+/// Current phase of a game.
+@derive(std.Eq, std.Show, Copy)
+pub enum Phase {
+    Playing,
+    Paused,
+    GameOver,
+    Won,
+}
+
+/// A grid coordinate (column, row).
+@derive(std.Eq, std.Show, Copy)
+pub struct Point {
+    pub x: i32,
+    pub y: i32,
+}
+
+/// What occupies a board cell, for rendering.
+@derive(std.Eq, std.Show, Copy)
+pub enum Cell {
+    Empty,
+    Food,
+    /// Body segment; `index` 0 is the tail and `len - 2` is next to the head.
+    Body { index: u64 },
+    Head,
+}
+
+/// Result of placing a new food pellet: where it landed and the advanced PRNG state.
+@derive(Copy)
+priv struct Spawn {
+    point: Point,
+    rng: u64,
+}
+
+/// Complete mutable state of one game.
+pub struct State {
+    /// Tail-first snake segments; the head is the last element.
+    pub snake: Vec<Point>,
+    /// Direction the snake is currently moving.
+    pub dir: Direction,
+    /// Direction the snake will move on the next tick (set by input).
+    pub pending_dir: Direction,
+    /// Current food pellet (ignored once the board is full).
+    pub food: Point,
+    /// Pellets eaten in this game.
+    pub score: u64,
+    /// Best score across restarts in this session.
+    pub best: u64,
+    /// PRNG state used for food placement.
+    pub rng: u64,
+    /// Whether the game is running, paused, lost, or won.
+    pub phase: Phase,
+}
+
+priv fn normalize_seed(seed: u64) -> u64 {
+    if seed == 0u64 { SEED_FALLBACK } else { seed }
+}
+
+/// Advances the xorshift64 PRNG by one step.
+priv fn next_rand(state: u64) -> u64 {
+    let x = state
+    x ^= x << 13u64
+    x ^= x >> 7u64
+    x ^= x << 17u64
+    x
+}
+
+priv fn opposite(a: Direction, b: Direction) -> bool {
+    match a {
+        .Up => b == .Down,
+        .Down => b == .Up,
+        .Left => b == .Right,
+        .Right => b == .Left,
+    }
+}
+
+pub fn in_bounds(p: Point) -> bool {
+    p.x >= 0 && p.x < GRID_W && p.y >= 0 && p.y < GRID_H
+}
+
+pub fn step(p: Point, d: Direction) -> Point {
+    match d {
+        .Up => Point { x: p.x, y: p.y - 1 },
+        .Down => Point { x: p.x, y: p.y + 1 },
+        .Left => Point { x: p.x - 1, y: p.y },
+        .Right => Point { x: p.x + 1, y: p.y },
+    }
+}
+
+/// Picks a uniform free cell (by scan order) with the PRNG, returning `None` when the snake
+/// fills the whole board.
+priv fn spawn_food(body: Vec<Point>, rng: u64) -> Option<Spawn> {
+    let free = CELL_COUNT - body.len()
+    if free == 0u64 { return .None }
+    let r = next_rand(rng)
+    let target = r % free
+    let seen = 0u64
+    for y in 0..GRID_H {
+        for x in 0..GRID_W {
+            let p = Point { x: x, y: y }
+            if !body.contains(p) {
+                if seen == target {
+                    return .Some(Spawn { point: p, rng: r })
+                }
+                seen += 1u64
+            }
+        }
+    }
+    .None
+}
+
+/// Builds a fresh game with a length-3 snake in the middle of the board, heading right.
+pub fn new_game(seed: u64) -> State {
+    let s = State {
+        snake: Vec.with_capacity<Point>(CELL_COUNT),
+        dir: .Right,
+        pending_dir: .Right,
+        food: Point { x: 0, y: 0 },
+        score: 0u64,
+        best: 0u64,
+        rng: normalize_seed(seed),
+        phase: .Playing,
+    }
+    reset(mut s, seed)
+    s
+}
+
+/// Starts a new round, keeping the best score of the session.
+pub fn restart(mut s: State, seed: u64) {
+    let best = s.best
+    reset(mut s, seed)
+    s.best = best
+}
+
+priv fn reset(mut s: State, seed: u64) {
+    s.dir = .Right
+    s.pending_dir = .Right
+    s.score = 0u64
+    s.phase = .Playing
+    s.rng = normalize_seed(seed)
+    s.snake.clear()
+    let cx = GRID_W / 2
+    let cy = GRID_H / 2
+    s.snake.push(Point { x: cx - 2, y: cy })
+    s.snake.push(Point { x: cx - 1, y: cy })
+    s.snake.push(Point { x: cx, y: cy })
+    let spawned = spawn_food(s.snake, s.rng)
+    match spawned {
+        .Some(sp) => {
+            s.food = sp.point
+            s.rng = sp.rng
+        },
+        .None => {
+            s.food = Point { x: 0, y: 0 }
+        },
+    }
+}
+
+/// Requests a turn for the next tick. Rejects reversals (relative to both the current and the
+/// already-queued direction), duplicate directions, and input while not playing. Because a
+/// pending turn must stay perpendicular to both directions, at most one turn is queued per tick,
+/// which makes an accidental double-tap reversal impossible.
+pub fn turn(mut s: State, next: Direction) -> bool {
+    if s.phase != .Playing { return false }
+    if next == s.pending_dir || next == s.dir { return false }
+    if opposite(next, s.dir) || opposite(next, s.pending_dir) { return false }
+    s.pending_dir = next
+    true
+}
+
+/// Pauses a running game or resumes a paused one. Returns whether the phase changed.
+pub fn toggle_pause(mut s: State) -> bool {
+    match s.phase {
+        .Playing => {
+            s.phase = .Paused
+            true
+        },
+        .Paused => {
+            s.phase = .Playing
+            true
+        },
+        _ => false,
+    }
+}
+
+/// Advances the game by one step. Returns `false` when the game is not in the `Playing` phase
+/// (paused, lost, or won), in which case nothing changes.
+pub fn tick(mut s: State) -> bool {
+    if s.phase != .Playing { return false }
+    s.dir = s.pending_dir
+    let n = s.snake.len()
+    let head = s.snake[n - 1u64]
+    let next = step(head, s.dir)
+    if !in_bounds(next) {
+        s.phase = .GameOver
+        return true
+    }
+    let eating = next == s.food
+    // On a normal move the tail cell (`snake[0]`) is vacated, so entering it is legal;
+    // when eating, the tail stays put and every segment is solid.
+    let first_solid = if eating { 0u64 } else { 1u64 }
+    for i in first_solid..n {
+        if s.snake[i] == next {
+            s.phase = .GameOver
+            return true
+        }
+    }
+    if eating {
+        s.snake.push(next)
+        s.score += 1u64
+        if s.score > s.best { s.best = s.score }
+        let spawned = spawn_food(s.snake, s.rng)
+        match spawned {
+            .Some(sp) => {
+                s.food = sp.point
+                s.rng = sp.rng
+            },
+            .None => {
+                // The last free cell was just eaten: the board is full.
+                s.phase = .Won
+            },
+        }
+    } else {
+        s.snake.drop_front(1u64)
+        s.snake.push(next)
+    }
+    true
+}
+
+/// Classifies a board cell for rendering. The head takes precedence over everything, then the
+/// body, then food (only while the board is not full).
+pub fn cell_at(s: State, p: Point) -> Cell {
+    let n = s.snake.len()
+    for i in 0..n {
+        if s.snake[i] == p {
+            if i + 1u64 == n { return .Head }
+            return .Body { index: i }
+        }
+    }
+    if s.phase != .Won && s.food == p { return .Food }
+    .Empty
+}
+
+test "new game starts with a length-3 snake heading right" {
+    let s = new_game(123u64)
+    assert s.phase == .Playing
+    assert s.snake.len() == START_LEN
+    assert s.score == 0u64
+    assert s.best == 0u64
+    assert s.dir == .Right
+    assert s.pending_dir == .Right
+    let tail = s.snake[0]
+    let mid = s.snake[1]
+    let head = s.snake[2]
+    assert tail.y == GRID_H / 2
+    assert mid.x == tail.x + 1 && mid.y == tail.y
+    assert head.x == mid.x + 1 && head.y == mid.y
+    assert cell_at(s, tail) == .Body { index: 0u64 }
+    assert cell_at(s, mid) == .Body { index: 1u64 }
+    assert cell_at(s, head) == .Head
+    assert cell_at(s, s.food) == .Food
+    assert !s.snake.contains(s.food)
+    assert cell_at(s, Point { x: 0, y: 0 }) == .Empty
+}
+
+test "zero seed is normalized and food never lands on the snake" {
+    for seed in 0..40u64 {
+        let s = new_game(seed)
+        assert s.rng != 0u64
+        assert !s.snake.contains(s.food)
+        assert in_bounds(s.food)
+        assert cell_at(s, s.food) == .Food
+    }
+}
+
+test "tick moves the snake one cell without changing its length" {
+    let s = new_game(1u64)
+    s.food = Point { x: 0, y: 0 }
+    let head = s.snake[2]
+    let tail = s.snake[0]
+    assert tick(mut s)
+    assert s.phase == .Playing
+    assert s.snake.len() == START_LEN
+    assert s.snake[2] == Point { x: head.x + 1, y: head.y }
+    assert s.snake[0] == Point { x: tail.x + 1, y: tail.y }
+    assert s.score == 0u64
+}
+
+test "eating grows the snake and respawns food off the body" {
+    let s = new_game(5u64)
+    let head = s.snake[2]
+    let before_rng = s.rng
+    s.food = Point { x: head.x + 1, y: head.y }
+    assert tick(mut s)
+    assert s.snake.len() == START_LEN + 1u64
+    assert s.snake[3] == Point { x: head.x + 1, y: head.y }
+    assert s.score == 1u64
+    assert s.best == 1u64
+    assert s.rng != before_rng
+    assert !s.snake.contains(s.food)
+    assert cell_at(s, s.food) == .Food
+}
+
+test "hitting a wall ends the game and freezes the snake" {
+    let s = new_game(13u64)
+    s.snake.clear()
+    s.snake.push(Point { x: GRID_W - 4, y: 4 })
+    s.snake.push(Point { x: GRID_W - 3, y: 4 })
+    s.snake.push(Point { x: GRID_W - 2, y: 4 })
+    s.food = Point { x: 0, y: 0 }
+    assert tick(mut s)
+    assert s.phase == .Playing
+    assert s.snake[2].x == GRID_W - 1
+    assert tick(mut s)
+    assert s.phase == .GameOver
+    assert s.snake[2].x == GRID_W - 1
+    assert !tick(mut s)
+    assert s.phase == .GameOver
+    assert !turn(mut s, .Up)
+    assert !toggle_pause(mut s)
+}
+
+test "moving into the vacated tail cell is legal" {
+    let s = new_game(9u64)
+    s.snake.clear()
+    s.snake.push(Point { x: 2, y: 1 })
+    s.snake.push(Point { x: 1, y: 1 })
+    s.snake.push(Point { x: 1, y: 2 })
+    s.snake.push(Point { x: 2, y: 2 })
+    s.food = Point { x: 0, y: 0 }
+    s.dir = .Up
+    s.pending_dir = .Up
+    assert tick(mut s)
+    assert s.phase == .Playing
+    assert s.snake.len() == 4u64
+    assert s.snake[3] == Point { x: 2, y: 1 }
+}
+
+test "moving into a non-tail body segment ends the game" {
+    let s = new_game(17u64)
+    s.snake.clear()
+    s.snake.push(Point { x: 1, y: 1 })
+    s.snake.push(Point { x: 1, y: 2 })
+    s.snake.push(Point { x: 2, y: 2 })
+    s.food = Point { x: 0, y: 0 }
+    s.dir = .Left
+    s.pending_dir = .Left
+    assert tick(mut s)
+    assert s.phase == .GameOver
+    assert s.score == 0u64
+}
+
+test "turn rejects reversals and double-taps within one tick" {
+    let s = new_game(11u64)
+    // Moving right: reversing left is rejected.
+    assert !turn(mut s, .Left)
+    assert s.pending_dir == .Right
+    // Repeating the current direction changes nothing.
+    assert !turn(mut s, .Right)
+    // Perpendicular turn is accepted.
+    assert turn(mut s, .Up)
+    assert s.pending_dir == .Up
+    // A second turn in the same tick is rejected both as a reversal (Left) and as a
+    // perpendicular direction (Down); only one turn can be queued.
+    assert !turn(mut s, .Left)
+    assert !turn(mut s, .Down)
+    assert s.pending_dir == .Up
+    assert tick(mut s)
+    assert s.dir == .Up
+    assert s.snake[2].y == GRID_H / 2 - 1
+    // Once the turn has been applied, the next perpendicular turn is accepted.
+    assert turn(mut s, .Left)
+    assert tick(mut s)
+    assert s.dir == .Left
+}
+
+test "pause freezes updates and can be toggled" {
+    let s = new_game(21u64)
+    s.food = Point { x: 0, y: 0 }
+    assert toggle_pause(mut s)
+    assert s.phase == .Paused
+    let head = s.snake[2]
+    assert !tick(mut s)
+    assert s.snake[2] == head
+    assert !turn(mut s, .Up)
+    assert toggle_pause(mut s)
+    assert s.phase == .Playing
+    assert tick(mut s)
+    assert s.snake[2] == Point { x: head.x + 1, y: head.y }
+}
+
+test "restart resets the round but keeps the best score" {
+    let s = new_game(31u64)
+    s.score = 7u64
+    s.best = 9u64
+    s.phase = .GameOver
+    s.dir = .Down
+    s.pending_dir = .Down
+    s.snake.push(Point { x: 5, y: 5 })
+    restart(mut s, 77u64)
+    assert s.phase == .Playing
+    assert s.score == 0u64
+    assert s.best == 9u64
+    assert s.snake.len() == START_LEN
+    assert s.dir == .Right
+    assert s.pending_dir == .Right
+    assert s.snake[2] == Point { x: GRID_W / 2, y: GRID_H / 2 }
+    assert !s.snake.contains(s.food)
+    assert s.rng != 0u64
+}
+
+test "spawn_food finds the only free cell and reports a full board" {
+    let body = Vec.with_capacity<Point>(CELL_COUNT)
+    let hole = Point { x: 5, y: 7 }
+    for y in 0..GRID_H {
+        for x in 0..GRID_W {
+            let p = Point { x: x, y: y }
+            if p != hole { body.push(p) }
+        }
+    }
+    assert body.len() == CELL_COUNT - 1u64
+    let spawned = spawn_food(body, 123u64)
+    assert spawned.is_some()
+    match spawned {
+        .Some(sp) => assert sp.point == hole,
+        .None => assert false,
+    }
+    body.push(hole)
+    assert spawn_food(body, 123u64).is_none()
+}
+
+test "filling the last free cell wins the game" {
+    let s = new_game(41u64)
+    s.snake.clear()
+    let last = Point { x: GRID_W - 1, y: 0 }
+    let before = Point { x: GRID_W - 2, y: 0 }
+    for y in 0..GRID_H {
+        for x in 0..GRID_W {
+            let p = Point { x: x, y: y }
+            if p != last && p != before { s.snake.push(p) }
+        }
+    }
+    s.snake.push(before)
+    s.dir = .Right
+    s.pending_dir = .Right
+    s.food = last
+    s.score = 380u64
+    s.best = 380u64
+    assert tick(mut s)
+    assert s.phase == .Won
+    assert s.snake.len() == CELL_COUNT
+    assert s.score == 381u64
+    assert s.best == 381u64
+    assert cell_at(s, last) == .Head
+    assert cell_at(s, before) == .Body { index: 382u64 }
+    assert !tick(mut s)
+    assert !turn(mut s, .Down)
+    assert !toggle_pause(mut s)
+}
